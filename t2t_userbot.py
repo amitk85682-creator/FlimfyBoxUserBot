@@ -100,6 +100,7 @@ def t2t_ensure_tables(conn):
             UNIQUE(channel_id, original_msg_id)
         );
     """)
+    cur.execute("ALTER TABLE t2t_channels ADD COLUMN IF NOT EXISTS batch_mode TEXT DEFAULT 'normal'")
     conn.commit()
     cur.close()
 
@@ -122,21 +123,24 @@ def t2t_fetch_next_channel(conn):
     # 1. First try to find a channel with status='pending'
     cur.execute("""
         SELECT id, channel_link, channel_id, channel_title, last_forwarded_msg_id,
-               total_files_found, total_files_forwarded, forward_to
+               total_files_found, total_files_forwarded, forward_to, COALESCE(batch_mode, 'normal')
         FROM t2t_channels WHERE status = 'pending'
         ORDER BY priority DESC, id ASC LIMIT 1
     """)
     row = cur.fetchone()
     if row:
         cur.close()
-        return {"id": row[0], "link": row[1], "channel_id": row[2], "title": row[3],
-                "last_msg_id": row[4], "found": row[5], "forwarded": row[6], "forward_to": row[7]}
+        return {
+            "id": row[0], "link": row[1], "channel_id": row[2], "title": row[3],
+            "last_msg_id": row[4], "found": row[5], "forwarded": row[6],
+            "forward_to": row[7], "batch_mode": (row[8] or "normal").strip().lower(),
+        }
 
     # 2. No pending channels — look for 'done' channels completed > 50 mins ago
     fifty_mins_ago = datetime.utcnow() - timedelta(minutes=50)
     cur.execute("""
         SELECT id, channel_link, channel_id, channel_title, last_forwarded_msg_id,
-               total_files_found, total_files_forwarded, forward_to
+               total_files_found, total_files_forwarded, forward_to, COALESCE(batch_mode, 'normal')
         FROM t2t_channels
         WHERE status = 'done'
           AND completed_at IS NOT NULL
@@ -154,8 +158,11 @@ def t2t_fetch_next_channel(conn):
     log.info(f"  🔄 Auto-Recheck: Channel '{row[3] or row[1]}' (ID: {ch_id}) was done >50min ago. Resetting to pending.")
     t2t_update_channel(conn, ch_id, status="pending", completed_at=None)
 
-    return {"id": row[0], "link": row[1], "channel_id": row[2], "title": row[3],
-            "last_msg_id": row[4], "found": row[5], "forwarded": row[6], "forward_to": row[7]}
+    return {
+        "id": row[0], "link": row[1], "channel_id": row[2], "title": row[3],
+        "last_msg_id": row[4], "found": row[5], "forwarded": row[6],
+        "forward_to": row[7], "batch_mode": (row[8] or "normal").strip().lower(),
+    }
 
 def t2t_update_channel(conn, ch_id, **kwargs):
     cur = conn.cursor()
@@ -756,16 +763,33 @@ async def t2t_forward_channel_files(conn, channel_data, remaining_limit, active_
     
     log.info(f"  ✅ Pre-scan found {scan_count}+ valid files. Proceeding with /superbatch...")
 
-    # Step 2: Send /superbatch if not already active for this target bot
+    # Step 2: Send /superbatch or /batch18 if not already active for this target bot
+    batch_mode = (channel_data.get("batch_mode") or "normal").strip().lower()
+    is_batch18 = (batch_mode == "batch18")
+    start_cmd = "/batch18" if is_batch18 else "/superbatch"
+    done_cmd = "/done18" if is_batch18 else "/superdone"
+
+    existing = active_batches.get(forward_to)
+    if existing and existing["mode"] != batch_mode:
+        log.info(f"  🔄 Switching @{forward_to} from {existing['mode']} to {batch_mode}: sending {existing['done_cmd']}...")
+        await asyncio.sleep(random.uniform(3, 6))
+        await safe_send_message(existing["bot"], existing["done_cmd"])
+        await asyncio.sleep(random.uniform(4, 6))
+        active_batches.pop(forward_to, None)
+
     if forward_to not in active_batches:
-        log.info(f"  📤 Sending /superbatch to @{forward_to}...")
-        sb = await safe_send_message(target_bot, "/superbatch")
+        log.info(f"  📤 Sending {start_cmd} to @{forward_to}...")
+        sb = await safe_send_message(target_bot, start_cmd)
         if not sb:
-            log.error("  ❌ Failed to send /superbatch")
-            t2t_update_channel(conn, ch_id, status="failed", notes="superbatch send failed")
+            log.error(f"  ❌ Failed to send {start_cmd}")
+            t2t_update_channel(conn, ch_id, status="failed", notes=f"{start_cmd} send failed")
             return False, 0
         await asyncio.sleep(5.0)
-        active_batches[forward_to] = target_bot
+        active_batches[forward_to] = {
+            "bot": target_bot,
+            "mode": batch_mode,
+            "done_cmd": done_cmd,
+        }
 
     # Step 3: Iterate channel messages (oldest-first) — BURST BATCH MODE
     log.info(f"  📡 Forwarding files from channel (from msg_id > {effective_min_id})...")
@@ -978,10 +1002,11 @@ async def t2t_run_pipeline():
 
         log.info(f"  📊 Hourly run finished: {hourly_total_forwarded}/{MAX_FILES_PER_RUN} files forwarded")
 
-        for target_name, bot_entity in active_batches.items():
-            log.info(f"  📤 Sending /superdone to @{target_name} at end of hourly run...")
+        for target_name, batch_info in active_batches.items():
+            done_cmd = batch_info["done_cmd"]
+            log.info(f"  📤 Sending {done_cmd} to @{target_name} at end of hourly run...")
             await asyncio.sleep(random.uniform(3, 6))
-            await safe_send_message(bot_entity, "/superdone")
+            await safe_send_message(batch_info["bot"], done_cmd)
             await asyncio.sleep(random.uniform(2, 4))
 
         db_utils.close_db_connection(conn)
